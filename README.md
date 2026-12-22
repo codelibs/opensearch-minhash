@@ -193,8 +193,8 @@ so unrelated documents are not grouped as duplicates. The signature has the usua
 length and depends only on the `_id`: it survives updates, and documents that share
 an `_id` in different indices also share it.
 
-- Documents indexed with an earlier version keep the shared all-`1` value until they
-  are indexed again.
+- Documents indexed with an earlier version keep the shared value with every bit set
+  until they are indexed again.
 - A document that has no value for the source field at all, or an explicit `null`
   without `null_value`, has no signature. Field collapsing puts such documents into
   one group, so index an empty string if they should stay separate.

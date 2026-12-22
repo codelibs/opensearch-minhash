@@ -18,6 +18,7 @@ package org.codelibs.opensearch.minhash.index.mapper;
 import static org.codelibs.opensearch.runner.OpenSearchRunner.newConfigs;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashSet;
 import java.util.List;
@@ -655,7 +656,7 @@ public class MinHashFieldMapperTest extends TestCase {
 
     public void test_valuesWithoutTokensDifferPerDocument() throws Exception {
         final String index = "test_no_tokens";
-        createIndexWithBitStringField(index, 1);
+        createIndexWithMinHashField(index, 1, true);
 
         runner.insert(index, "1", "{\"content\":\"\"}");
         runner.insert(index, "2", "{\"content\":\"\"}");
@@ -686,7 +687,7 @@ public class MinHashFieldMapperTest extends TestCase {
 
     public void test_valueWithoutTokensDependsOnlyOnId() throws Exception {
         final String index = "test_no_tokens_stable";
-        createIndexWithBitStringField(index, 1);
+        createIndexWithMinHashField(index, 1, true);
 
         runner.insert(index, "1", "{\"content\":\"\"}");
         runner.refresh();
@@ -709,7 +710,7 @@ public class MinHashFieldMapperTest extends TestCase {
 
     public void test_longValueWithoutTokens() throws Exception {
         final String index = "test_no_tokens_long";
-        createIndexWithBitStringField(index, 3);
+        createIndexWithMinHashField(index, 3, true);
 
         runner.insert(index, "1", "{\"content\":\"\"}");
         runner.insert(index, "2", "{\"content\":\"\"}");
@@ -724,7 +725,28 @@ public class MinHashFieldMapperTest extends TestCase {
         assertFalse(value1.substring(256).matches("0+|1+"));
     }
 
-    private void createIndexWithBitStringField(final String index, final int bit) throws Exception {
+    public void test_base64ValueWithoutTokens() throws Exception {
+        final String index = "test_no_tokens_base64";
+        createIndexWithMinHashField(index, 1, false);
+
+        runner.insert(index, "1", "{\"content\":\"\"}");
+        runner.insert(index, "2", "{\"content\":\"\"}");
+        runner.refresh();
+
+        final String value1 = getSignatures(index, "1").get(0);
+        final String value2 = getSignatures(index, "2").get(0);
+        assertFalse(value1.equals(value2));
+
+        final byte[] allBitsSet = new byte[16];
+        Arrays.fill(allBitsSet, (byte) 0xff);
+        for (final String value : new String[] { value1, value2 }) {
+            final byte[] bytes = Base64.getDecoder().decode(value);
+            assertEquals(16, bytes.length);
+            assertFalse(value, Arrays.equals(allBitsSet, bytes));
+        }
+    }
+
+    private void createIndexWithMinHashField(final String index, final int bit, final boolean bitString) throws Exception {
         final String indexSettings = "{\"index\":{\"analysis\":{"
                 + "\"filter\":{\"my_minhash\":{\"type\":\"minhash\",\"bit\":" + bit + ",\"size\":128}},"
                 + "\"analyzer\":{\"minhash_analyzer\":{\"type\":\"custom\",\"tokenizer\":\"standard\",\"filter\":[\"my_minhash\"]}}}}}";
@@ -741,11 +763,11 @@ public class MinHashFieldMapperTest extends TestCase {
                 .endObject()
                 .startObject("minhash_value")
                 .field("type", "minhash")
-                .field("bit_string", true)
-                .field("minhash_analyzer", "minhash_analyzer")
-                .endObject()
-                .endObject()
-                .endObject();
+                .field("minhash_analyzer", "minhash_analyzer");
+        if (bitString) {
+            mappingBuilder.field("bit_string", true);
+        }
+        mappingBuilder.endObject().endObject().endObject();
 
         runner.createMapping(index, mappingBuilder);
     }

@@ -184,6 +184,21 @@ curl -XPUT 'localhost:9200/documents' -H 'Content-Type: application/json' -d '{
 }'
 ```
 
+### Input without tokens
+
+The `minhash` filter yields the same value for every input that has no tokens, such
+as an empty string, punctuation only, or stop words only. The `minhash` field type
+does not store that shared value: it derives the signature from the document `_id`,
+so unrelated documents are not grouped as duplicates. The signature has the usual
+length and depends only on the `_id`: it survives updates, and documents that share
+an `_id` in different indices also share it.
+
+- Documents indexed with an earlier version keep the shared all-`1` value until they
+  are indexed again.
+- A document that has no value for the source field at all, or an explicit `null`
+  without `null_value`, has no signature. Field collapsing puts such documents into
+  one group, so index an empty string if they should stay separate.
+
 ## Examples
 
 ### Finding duplicates

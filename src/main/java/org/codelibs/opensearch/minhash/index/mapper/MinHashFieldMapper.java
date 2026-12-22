@@ -45,6 +45,8 @@ import org.opensearch.index.mapper.MapperParsingException;
 import org.opensearch.index.mapper.ParametrizedFieldMapper;
 import org.opensearch.index.mapper.ParseContext;
 
+import com.google.common.hash.Hashing;
+
 public class MinHashFieldMapper extends ParametrizedFieldMapper {
 
     public static final String CONTENT_TYPE = "minhash";
@@ -261,7 +263,13 @@ public class MinHashFieldMapper extends ParametrizedFieldMapper {
             return;
         }
 
-        final byte[] minhashValue = MinHash.calculate(minhashAnalyzer, value);
+        byte[] minhashValue = MinHash.calculate(minhashAnalyzer, value);
+        // Every input without tokens gets the same value, which would make unrelated
+        // documents look like duplicates, so derive the value from the document id.
+        if (minhashValue != null && Arrays.equals(minhashValue, MinHash.calculate(minhashAnalyzer, ""))) {
+            minhashValue = hashId(context.sourceToParse().id(), minhashValue.length);
+        }
+
         final String stringValue;
         if (bitString) {
             stringValue = MinHash.toBinaryString(minhashValue);
@@ -285,6 +293,17 @@ public class MinHashFieldMapper extends ParametrizedFieldMapper {
             context.doc().add(new SortedSetDocValuesField(fieldType().name(),
                     binaryValue));
         }
+    }
+
+    private static byte[] hashId(final String id, final int length) {
+        final byte[] value = new byte[length];
+        for (int seed = 0, offset = 0; offset < length; seed++) {
+            final byte[] hash = Hashing.murmur3_128(seed).hashString(id, StandardCharsets.UTF_8).asBytes();
+            final int size = Math.min(hash.length, length - offset);
+            System.arraycopy(hash, 0, value, offset, size);
+            offset += size;
+        }
+        return value;
     }
 
     @Override

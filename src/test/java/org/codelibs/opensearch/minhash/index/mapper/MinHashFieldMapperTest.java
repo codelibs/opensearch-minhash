@@ -17,19 +17,27 @@ package org.codelibs.opensearch.minhash.index.mapper;
 
 import static org.codelibs.opensearch.runner.OpenSearchRunner.newConfigs;
 
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.codelibs.opensearch.runner.OpenSearchRunner;
 import org.opensearch.action.DocWriteResponse.Result;
 import org.opensearch.action.get.GetResponse;
 import org.opensearch.action.index.IndexResponse;
+import org.opensearch.action.search.SearchResponse;
 import org.opensearch.common.document.DocumentField;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.settings.Settings.Builder;
 import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.common.xcontent.XContentType;
 import org.opensearch.core.xcontent.XContentBuilder;
+import org.opensearch.index.query.QueryBuilders;
+import org.opensearch.search.collapse.CollapseBuilder;
 
 import com.google.common.collect.Lists;
 
@@ -644,5 +652,136 @@ public class MinHashFieldMapperTest extends TestCase {
                 .actionGet();
 
         assertTrue(response.isExists());
+    }
+
+    public void test_valuesWithoutTokensDifferPerDocument() throws Exception {
+        final String index = "test_no_tokens";
+        createIndexWithMinHashField(index, 1, true);
+
+        runner.insert(index, "1", "{\"content\":\"\"}");
+        runner.insert(index, "2", "{\"content\":\"\"}");
+        runner.insert(index, "3", "{\"content\":\"   \"}");
+        runner.insert(index, "4", "{\"content\":\"... !!!\"}");
+        // every element is without tokens: the field has to stay single valued
+        runner.insert(index, "5", "{\"content\":[\"\",\"...\"]}");
+        runner.insert(index, "6", "{\"content\":\"same words\"}");
+        runner.insert(index, "7", "{\"content\":\"same words\"}");
+        runner.refresh();
+
+        final Set<String> values = new HashSet<>();
+        for (final String id : new String[] { "1", "2", "3", "4", "5" }) {
+            final List<String> signatures = getSignatures(index, id);
+            assertEquals(id, 1, signatures.size());
+            assertEquals(128, signatures.get(0).length());
+            assertFalse(id, signatures.get(0).matches("1+"));
+            values.add(signatures.get(0));
+        }
+        assertEquals(5, values.size());
+        assertEquals(getSignatures(index, "6"), getSignatures(index, "7"));
+
+        final SearchResponse response =
+                runner.client().prepareSearch(index).setCollapse(new CollapseBuilder("minhash_value")).setSize(10).get();
+        assertEquals(0, response.getFailedShards());
+        assertEquals(6, response.getHits().getHits().length);
+    }
+
+    public void test_valueWithoutTokensDependsOnlyOnId() throws Exception {
+        final String index = "test_no_tokens_stable";
+        createIndexWithMinHashField(index, 1, true);
+
+        runner.insert(index, "1", "{\"content\":\"\"}");
+        runner.refresh();
+        final List<String> empty = getSignatures(index, "1");
+        assertFalse(empty.get(0).matches("1+"));
+
+        runner.client().prepareUpdate(index, "1").setDoc("{\"num\":1}", XContentType.JSON).get();
+        runner.refresh();
+        assertEquals(empty, getSignatures(index, "1"));
+
+        runner.client().prepareUpdate(index, "1").setDoc("{\"content\":\"real words\"}", XContentType.JSON).get();
+        runner.insert(index, "2", "{\"content\":\"real words\"}");
+        runner.refresh();
+        assertEquals(getSignatures(index, "2"), getSignatures(index, "1"));
+
+        runner.client().prepareIndex(index).setId("1").setSource("{\"content\":\"...\",\"num\":2}", XContentType.JSON).get();
+        runner.refresh();
+        assertEquals(empty, getSignatures(index, "1"));
+    }
+
+    public void test_longValueWithoutTokens() throws Exception {
+        final String index = "test_no_tokens_long";
+        createIndexWithMinHashField(index, 3, true);
+
+        runner.insert(index, "1", "{\"content\":\"\"}");
+        runner.insert(index, "2", "{\"content\":\"\"}");
+        runner.refresh();
+
+        final String value1 = getSignatures(index, "1").get(0);
+        final String value2 = getSignatures(index, "2").get(0);
+        assertEquals(384, value1.length());
+        assertEquals(384, value2.length());
+        assertFalse(value1.equals(value2));
+        // the tail is filled as well as the head
+        assertFalse(value1.substring(256).matches("0+|1+"));
+    }
+
+    public void test_base64ValueWithoutTokens() throws Exception {
+        final String index = "test_no_tokens_base64";
+        createIndexWithMinHashField(index, 1, false);
+
+        runner.insert(index, "1", "{\"content\":\"\"}");
+        runner.insert(index, "2", "{\"content\":\"\"}");
+        runner.refresh();
+
+        final String value1 = getSignatures(index, "1").get(0);
+        final String value2 = getSignatures(index, "2").get(0);
+        assertFalse(value1.equals(value2));
+
+        final byte[] allBitsSet = new byte[16];
+        Arrays.fill(allBitsSet, (byte) 0xff);
+        for (final String value : new String[] { value1, value2 }) {
+            final byte[] bytes = Base64.getDecoder().decode(value);
+            assertEquals(16, bytes.length);
+            assertFalse(value, Arrays.equals(allBitsSet, bytes));
+        }
+    }
+
+    private void createIndexWithMinHashField(final String index, final int bit, final boolean bitString) throws Exception {
+        final String indexSettings = "{\"index\":{\"analysis\":{"
+                + "\"filter\":{\"my_minhash\":{\"type\":\"minhash\",\"bit\":" + bit + ",\"size\":128}},"
+                + "\"analyzer\":{\"minhash_analyzer\":{\"type\":\"custom\",\"tokenizer\":\"standard\",\"filter\":[\"my_minhash\"]}}}}}";
+
+        runner.createIndex(index, Settings.builder().loadFromSource(indexSettings, XContentType.JSON).build());
+        runner.ensureYellow(index);
+
+        final XContentBuilder mappingBuilder = XContentFactory.jsonBuilder()
+                .startObject()
+                .startObject("properties")
+                .startObject("content")
+                .field("type", "text")
+                .field("copy_to", "minhash_value")
+                .endObject()
+                .startObject("minhash_value")
+                .field("type", "minhash")
+                .field("minhash_analyzer", "minhash_analyzer");
+        if (bitString) {
+            mappingBuilder.field("bit_string", true);
+        }
+        mappingBuilder.endObject().endObject().endObject();
+
+        runner.createMapping(index, mappingBuilder);
+    }
+
+    private List<String> getSignatures(final String index, final String id) {
+        final SearchResponse response = runner.client()
+                .prepareSearch(index)
+                .setQuery(QueryBuilders.idsQuery().addIds(id))
+                .addDocValueField("minhash_value")
+                .get();
+        final List<String> values = new ArrayList<>();
+        for (final Object value : response.getHits().getAt(0).getFields().get("minhash_value").getValues()) {
+            values.add((String) value);
+        }
+        return values;
     }
 }

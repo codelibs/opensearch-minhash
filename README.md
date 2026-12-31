@@ -184,6 +184,22 @@ curl -XPUT 'localhost:9200/documents' -H 'Content-Type: application/json' -d '{
 }'
 ```
 
+### Several values in one document
+
+All values that a document gives a `minhash` field, through an array, `copy_to` or both,
+make one signature. They are concatenated without a separator, in the order they appear
+in the document, so how a text is split does not affect its signature: a text indexed as
+an array of chunks has the same signature as the same text indexed as a single value.
+
+- The values of a truly multi-valued field, such as a list of tags, are joined in the
+  same way, so the last word of one value runs into the first word of the next.
+- Each nested object is a document of its own and has its own signature. With
+  `include_in_parent` or `include_in_root`, the parent receives one signature for each
+  nested object.
+- Documents indexed with an earlier version keep their signatures, one for each value,
+  until they are indexed again. Field collapsing fails on a document that has more than
+  one.
+
 ### Input without tokens
 
 The `minhash` filter yields the same value for every input that has no tokens, such

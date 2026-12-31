@@ -20,6 +20,7 @@ import static org.opensearch.common.xcontent.support.XContentMapValues.nodeStrin
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
@@ -28,9 +29,9 @@ import java.util.Map;
 
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.FieldType;
-import org.apache.lucene.document.SortedSetDocValuesField;
+import org.apache.lucene.document.StoredValue;
+import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.IndexOptions;
-import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.util.BytesRef;
 import org.codelibs.minhash.MinHash;
 import org.opensearch.common.lucene.Lucene;
@@ -62,10 +63,66 @@ public class MinHashFieldMapper extends ParametrizedFieldMapper {
         }
     }
 
+    /**
+     * The field of one Lucene document. It collects all values the document gives the mapper
+     * and holds a single signature of their concatenation, calculated when the field is read,
+     * that is, after the values have been added.
+     */
     public static class MinHashField extends Field {
-        public MinHashField(final String field, final BytesRef term,
-                final FieldType ft) {
-            super(field, term, ft);
+
+        private final NamedAnalyzer analyzer;
+
+        private final boolean bitString;
+
+        private final String id;
+
+        private final List<String> values = new ArrayList<>(1);
+
+        private BytesRef signature;
+
+        public MinHashField(final String field, final FieldType ft,
+                final NamedAnalyzer analyzer, final boolean bitString,
+                final String id) {
+            super(field, new BytesRef(), ft);
+            this.analyzer = analyzer;
+            this.bitString = bitString;
+            this.id = id;
+        }
+
+        private void addValue(final String value) {
+            values.add(value);
+            signature = null;
+        }
+
+        @Override
+        public BytesRef binaryValue() {
+            if (signature == null) {
+                signature = calculateSignature();
+            }
+            return signature;
+        }
+
+        @Override
+        public StoredValue storedValue() {
+            // Field.storedValue() does not go through binaryValue()
+            return fieldType().stored() ? new StoredValue(binaryValue()) : null;
+        }
+
+        private BytesRef calculateSignature() {
+            try {
+                byte[] minhashValue = MinHash.calculate(analyzer, String.join("", values));
+                // Every input without tokens gets the same value, which would make unrelated
+                // documents look like duplicates, so derive the value from the document id.
+                if (minhashValue != null && Arrays.equals(minhashValue, MinHash.calculate(analyzer, ""))) {
+                    minhashValue = hashId(id, minhashValue.length);
+                }
+                return new BytesRef(bitString ? MinHash.toBinaryString(minhashValue)
+                        : Base64.getEncoder().encodeToString(minhashValue));
+            } catch (final IOException | RuntimeException e) {
+                // Lucene reads the field after parsing, so report a failure as parsing would
+                throw new MapperParsingException("failed to calculate the minhash of field [{}] in document with id '{}'",
+                        e, name(), id);
+            }
         }
     }
 
@@ -240,7 +297,10 @@ public class MinHashFieldMapper extends ParametrizedFieldMapper {
         this.nullValue = builder.nullValue.getValue();
         this.bitString = builder.bitString.getValue();
         this.minhashAnalyzer = minhashAnalyzer;
-        this.fieldType = fieldType;
+        // a copy: the given one belongs to the mapped field type as well
+        this.fieldType = new FieldType(fieldType);
+        this.fieldType.setDocValuesType(hasDocValues ? DocValuesType.SORTED_SET : DocValuesType.NONE);
+        this.fieldType.freeze();
         this.keywordFieldBuilder = keywordFieldBuilder;
     }
 
@@ -263,36 +323,18 @@ public class MinHashFieldMapper extends ParametrizedFieldMapper {
             return;
         }
 
-        byte[] minhashValue = MinHash.calculate(minhashAnalyzer, value);
-        // Every input without tokens gets the same value, which would make unrelated
-        // documents look like duplicates, so derive the value from the document id.
-        if (minhashValue != null && Arrays.equals(minhashValue, MinHash.calculate(minhashAnalyzer, ""))) {
-            minhashValue = hashId(context.sourceToParse().id(), minhashValue.length);
-        }
-
-        final String stringValue;
-        if (bitString) {
-            stringValue = MinHash.toBinaryString(minhashValue);
-        } else {
-            stringValue = new String(Base64.getEncoder().encode(minhashValue),
-                    StandardCharsets.UTF_8);
-        }
-
-        if (indexed || stored) {
-            final IndexableField field = new MinHashField(fieldType().name(),
-                    new BytesRef(stringValue), fieldType);
-            context.doc().add(field);
+        // one field for each Lucene document, however many values the document has
+        MinHashField field = (MinHashField) context.doc().getByKey(fieldType().name());
+        if (field == null) {
+            field = new MinHashField(fieldType().name(), fieldType, minhashAnalyzer,
+                    bitString, context.sourceToParse().id());
+            context.doc().addWithKey(fieldType().name(), field);
 
             if (!hasDocValues) {
                 createFieldNamesField(context);
             }
         }
-
-        if (hasDocValues) {
-            final BytesRef binaryValue = new BytesRef(stringValue);
-            context.doc().add(new SortedSetDocValuesField(fieldType().name(),
-                    binaryValue));
-        }
+        field.addValue(value);
     }
 
     private static byte[] hashId(final String id, final int length) {
